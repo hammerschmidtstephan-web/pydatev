@@ -10,12 +10,17 @@ import datetime
 from collections import UserDict
 import decimal
 import pickle
-import pkg_resources
+import tempfile
+from importlib import resources
 
 try:
     import pandas as pd
 except ImportError:
     pass
+
+
+# DATEV reads and writes EXTF files as Windows-1252 (not ISO-8859-1, which lacks the euro sign).
+DATEV_ENCODING = "cp1252"
 
 
 class DatevFormatError(ValueError):
@@ -24,8 +29,17 @@ class DatevFormatError(ValueError):
     pass
 
 
-with pkg_resources.resource_stream(__name__, "format-specifications.dat") as f:
+with resources.files(__package__).joinpath("format-specifications.dat").open("rb") as f:
     specifications = pickle.load(f)
+
+
+# Column headings in the official DATEV export that differ from the internal label and have no LabelAlias.
+_HEADING_OVERRIDES = {"Buchungstyp (Anzahlungen)": "Buchungstyp"}
+
+
+def _column_heading(field):
+    """Return the official DATEV column heading for a field (the Python-side key stays field['Label'])."""
+    return _HEADING_OVERRIDES.get(field["Label"]) or field.get("LabelAlias") or field["Label"]
 
 
 class DatevEntry(UserDict):
@@ -54,8 +68,10 @@ class DatevEntry(UserDict):
         decimal_places = int(self._fields_dict[key]["DecimalPlaces"])
         if value is not None:
             if format_type == "Betrag":
-                if not isinstance(value, (float, decimal.Decimal)):
-                    raise DatevFormatError("The value for key '{}' needs to be of type float.".format(key))
+                if isinstance(value, bool) or not isinstance(value, (int, float, decimal.Decimal)):
+                    raise DatevFormatError(
+                        "The value for key '{}' needs to be a number (int, float or decimal.Decimal).".format(key)
+                    )
             elif format_type == "Datum":
                 if (
                     type(value) is not datetime.date
@@ -78,8 +94,10 @@ class DatevEntry(UserDict):
                 if not isinstance(value, int):
                     raise DatevFormatError("The value for key '{}' needs to be of type int.".format(key))
             elif format_type == "Zahl" and decimal_places > 0:
-                if not isinstance(value, float):
-                    raise DatevFormatError("The value for key '{}' needs to be of type float.".format(key))
+                if isinstance(value, bool) or not isinstance(value, (int, float, decimal.Decimal)):
+                    raise DatevFormatError(
+                        "The value for key '{}' needs to be a number (int, float or decimal.Decimal).".format(key)
+                    )
             elif format_type == "Zeitstempel":
                 if not isinstance(value, datetime.datetime):
                     raise DatevFormatError("The value for key '{}' needs to be of type datetime.datetime.".format(key))
@@ -147,7 +165,7 @@ class DatevEntry(UserDict):
 
             elif format_type == "Zeitstempel":
                 s = "{:0>4d}{:0>2d}{:0>2d}{:0>2d}{:0>2d}{:0>2d}{:0>3d}".format(
-                    value.year, value.month, value.day, value.hour, value.minute, value.second, value.microsecond
+                    value.year, value.month, value.day, value.hour, value.minute, value.second, value.microsecond // 1000
                 )
 
             else:
@@ -210,7 +228,7 @@ class DatevEntry(UserDict):
         elif format_type == "Zeitstempel":
             t = string
             value = datetime.datetime(
-                int(t[:4]), int(t[4:6]), int(t[6:8]), int(t[8:10]), int(t[10:12]), int(t[12:14]), int(t[14:17])
+                int(t[:4]), int(t[4:6]), int(t[6:8]), int(t[8:10]), int(t[10:12]), int(t[12:14]), int(t[14:17] or 0) * 1000
             )
         self[key] = value
 
@@ -260,8 +278,13 @@ class DatevDataCategory(object):
         ----------
         filename:       string
         """
-        with open(filename, "r", encoding="ISO-8859-1") as f:
-            content = f.read().splitlines()
+        with open(filename, "rb") as f:
+            raw = f.read()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            text = raw.decode("utf-8-sig")
+        else:
+            text = raw.decode(DATEV_ENCODING, errors="replace")
+        content = text.splitlines()
         header_line = content[0]
         column_line = content[1]
         entry_lines = content[2:]
@@ -287,9 +310,27 @@ class DatevDataCategory(object):
             raise DatevFormatError(
                 "The Datev file specification require that the filename has the format EXTF_<arbitrary-name>.csv, e.g. EXTF_Buchungsstapel__<date_time>_<export number>.csv ."
             )
-        with open(filename, "w", encoding="ISO-8859-1") as f:
-            f.write(self._metadata.serialize() + "\n")
-            f.write(self.serialize_data())
+        if self._metadata["Erzeugt am"] is None:
+            now = datetime.datetime.now()
+            self._metadata["Erzeugt am"] = now.replace(microsecond=now.microsecond // 1000 * 1000)  # DATEV stores milliseconds
+        text = self._metadata.serialize() + "\r\n" + self.serialize_data() + "\r\n"
+        try:
+            content = text.encode(DATEV_ENCODING)
+        except UnicodeEncodeError as e:
+            raise DatevFormatError(
+                f"The character {text[e.start]!r} cannot be stored in a DATEV file (Windows-1252). Please remove or replace it."
+            ) from None
+        # Write to a temporary file first and move it into place, so a failure never leaves a half-written file behind.
+        directory = os.path.dirname(os.path.abspath(filename))
+        fd, tmp = tempfile.mkstemp(prefix=".tmp_", suffix=".csv", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(content)
+            os.replace(tmp, filename)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
 
     @property
     def data(self):
@@ -321,11 +362,11 @@ class DatevDataCategory(object):
         lines = []
         # header
         first_entry = self._data[0]
-        lines.append(";".join(first_entry.keys()))
+        lines.append(";".join(_column_heading(field) for field in first_entry._fields))
         # body
         for entry in self._data:
             lines.append(entry.serialize())
-        return "\n".join(lines)
+        return "\r\n".join(lines)
 
     def export_as_pandas_dataframe(self):
         """Return data as a pandas DataFrame."""
@@ -375,7 +416,7 @@ class Buchungsstapel(DatevDataCategory):
         datum_von=None,
         datum_bis=None,
         waehrungskennzeichen=None,
-        version=9,
+        version=13,
     ):
         """If you specify the filename, the data will be loaded from there and the other parameters of this functions are ignored. If you don't specify the filename, a new empty Buchungsstapel will be created using the metadata of the other parameters.
 
@@ -389,7 +430,7 @@ class Buchungsstapel(DatevDataCategory):
         datum_von:              datetime.date
         datum_bis:              datetime.date
         waehrungskennzeichen:   str, optional, but recommended
-        version:                int, optional
+        version:                int, optional, defaults to 13 (the current DATEV format version)
         """
         super().__init__()
         # Belege live in an attached Belegarchiv (pydatev._belege); set
